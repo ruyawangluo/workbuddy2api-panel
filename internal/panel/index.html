@@ -1373,6 +1373,26 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   </div>
 </div>
 
+<!-- 账号代理：每号固定出口，所有上游请求（含聊天流）都走该代理 -->
+<div class="veil" id="proxyVeil">
+  <div class="dlg" style="width:560px">
+    <header>
+      <h3>账号代理 <span class="hint" id="proxyWho"></span></h3>
+      <div class="hint">设置后该账号的全部上游请求固定从这条代理发出。支持 http://、https://、socks5://、socks5h://；带认证写成 scheme://user:pass@host:port。留空保存 = 恢复直连。</div>
+    </header>
+    <div class="body">
+      <input id="proxyInput" type="text" placeholder="socks5://user:pass@127.0.0.1:1080" autocomplete="off" spellcheck="false">
+      <div class="hint" id="proxyCur" style="margin-top:10px"></div>
+      <div class="state err" id="proxyErr" hidden style="margin-top:10px"></div>
+    </div>
+    <footer>
+      <span class="grow"></span>
+      <button id="btnProxyCancel">取消</button>
+      <button class="primary" id="btnProxySave">保存</button>
+    </footer>
+  </div>
+</div>
+
 <!-- 账号备注：只写本机 localStorage，不写回服务器；账号池与用量两个视图同步显示 -->
 <div class="veil" id="remarkVeil">
   <div class="dlg" style="width:560px">

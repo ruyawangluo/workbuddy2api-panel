@@ -33,7 +33,7 @@ import (
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
 // 采用构建日期 + 时间（本地时区），便于区分自建版本。
-const appVersion = "2026.10.27-16:30"
+const appVersion = "V2026.12.01"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -136,6 +136,9 @@ func main() {
 	}
 
 	up := upstream.New()
+	// 按账号固定出口：账号配置了代理时，该账号的全部上游请求（含聊天 SSE）
+	// 都从同一代理发出；未配置的账号保持直连。
+	up.ProxyFor = p.Proxy
 
 	// 积分保底的「收费」兜底判据：接上游模型目录的积分倍率表。本地实测台账无观测
 	// 时用它判收费——否则「没学过」恒等于「放行」，高价新模型会把触底号一笔打穿
