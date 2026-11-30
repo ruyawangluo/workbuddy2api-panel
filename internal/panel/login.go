@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -84,8 +85,27 @@ type apiEnvelope struct {
 	Data json.RawMessage `json:"data"`
 }
 
+// loginClient 为设备授权链路构造 client：未选代理用共享 loginHTTP，
+// 选定代理则新建独立 client（调用方负责 CloseIdleConnections）。
+func (p *Panel) loginClient(proxyURL string) (*http.Client, error) {
+	if proxyURL == "" {
+		return loginHTTP, nil
+	}
+	cl, err := p.cfg.Upstream.ProxyHTTPClient(proxyURL, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if cl == nil {
+		return nil, fmt.Errorf("proxy client unavailable")
+	}
+	return cl, nil
+}
+
 // doJSON 发一次 JSON 请求并解信封。origin 为 Origin/Referer 基础域（随 realm 切）。
-func doJSON(method, fullURL, bearer string, body io.Reader, origin string) (json.RawMessage, int, error) {
+func doJSON(client *http.Client, method, fullURL, bearer string, body io.Reader, origin string) (json.RawMessage, int, error) {
+	if client == nil {
+		client = loginHTTP
+	}
 	req, err := http.NewRequest(method, fullURL, body)
 	if err != nil {
 		return nil, 0, err
@@ -94,7 +114,7 @@ func doJSON(method, fullURL, bearer string, body io.Reader, origin string) (json
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	resp, err := loginHTTP.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -117,18 +137,38 @@ func doJSON(method, fullURL, bearer string, body io.Reader, origin string) (json
 // body 可带 {"realm":"global"}（缺省 cn）；state 会话记 realm，poll 同 realm 落盘。
 func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 	realm := "cn"
+	proxyID := ""
 	if r.Body != nil {
 		var reqBody struct {
-			Realm string `json:"realm"`
+			Realm   string `json:"realm"`
+			ProxyID string `json:"proxy_id"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&reqBody); err == nil {
 			if reqBody.Realm == "global" {
 				realm = "global"
 			}
+			proxyID = strings.TrimSpace(reqBody.ProxyID)
 		}
 	}
+	proxyURL := ""
+	if proxyID != "" {
+		u, ok := p.cfg.Pool.ProxyURLByID(proxyID)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "proxy not found")
+			return
+		}
+		proxyURL = u
+	}
+	client, err := p.loginClient(proxyURL)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "proxy client: "+err.Error())
+		return
+	}
+	if client != loginHTTP {
+		defer client.CloseIdleConnections()
+	}
 	epState, _, _, origin := loginEndpoints(realm)
-	data, status, err := doJSON(http.MethodPost, epState, "", bytes.NewReader([]byte("{}")), origin)
+	data, status, err := doJSON(client, http.MethodPost, epState, "", bytes.NewReader([]byte("{}")), origin)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
 		return
@@ -148,9 +188,9 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			delete(p.logins, s)
 		}
 	}
-	p.logins[st.State] = loginSession{created: time.Now(), realm: realm}
+	p.logins[st.State] = loginSession{created: time.Now(), realm: realm, proxyID: proxyID, proxyURL: proxyURL}
 	p.loginMu.Unlock()
-	log.Printf("panel: 发起 OAuth 添加账号 realm=%s（state=%s...）", realm, st.State[:min(8, len(st.State))])
+	log.Printf("panel: 发起 OAuth 添加账号 realm=%s proxy=%q（state=%s...）", realm, proxyID, st.State[:min(8, len(st.State))])
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": st.AuthURL, "state": st.State, "realm": realm})
 }
 
@@ -168,10 +208,18 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "unknown or expired state（请重新发起添加账号）")
 		return
 	}
+	client, err := p.loginClient(sess.proxyURL)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "proxy client: "+err.Error())
+		return
+	}
+	if client != loginHTTP {
+		defer client.CloseIdleConnections()
+	}
 	_, epToken, epAcct, origin := loginEndpoints(sess.realm)
 
 	// auth/token 是权威登录状态端点：pending 时业务 code 非 0（"login ing"）。
-	tokRaw, _, err := doJSON(http.MethodGet, epToken+state, "", nil, origin)
+	tokRaw, _, err := doJSON(client, http.MethodGet, epToken+state, "", nil, origin)
 	if err != nil {
 		// pending / 未完成：面板前端继续轮询。
 		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": err.Error()})
@@ -194,7 +242,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	if acctRaw, _, err := doJSON(http.MethodGet, epAcct+state, tok.AccessToken, nil, origin); err == nil {
+	if acctRaw, _, err := doJSON(client, http.MethodGet, epAcct+state, tok.AccessToken, nil, origin); err == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	}
 	if acct.UID == "" {
@@ -242,7 +290,20 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	// 会直接复用该账号，返回与池中已有账号相同的 uid。此时 Add 按 uid 覆盖凭证，
 	// 账号数不变，前端若仍提示「已添加」会让人误以为新增成功，故显式区分。
 	existing := p.cfg.Pool.AuthByUID(acct.UID) != nil
-	p.cfg.Pool.Add(a)
+	// 授权链路已走 sess.proxyURL；若期间代理被改址，绑定 ID 会让后续请求换出口 IP。
+	// 此处硬失败，要求重新发起登录，避免同一账号的授权与使用走不同出口。
+	if sess.proxyID != "" {
+		if cur, ok := p.cfg.Pool.ProxyURLByID(sess.proxyID); !ok || cur != sess.proxyURL {
+			writeErr(w, http.StatusBadGateway, "proxy changed or removed during login，请重新发起添加账号")
+			return
+		}
+	}
+	// 与 Add 同一把锁绑定代理：避免新账号先以直连状态被调度器选中。
+	// 未选择代理时保留已有绑定（新账号即直连）。
+	if err := p.cfg.Pool.AddWithProxy(a, sess.proxyID); err != nil {
+		writeErr(w, http.StatusBadGateway, "bind proxy: "+err.Error())
+		return
+	}
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
 
 	// 顺带签到 + 余额刷新（幂等；失败不影响登录结果，只体现在返回字段里）。

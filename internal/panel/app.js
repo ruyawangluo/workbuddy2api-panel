@@ -9,6 +9,8 @@ let view = 'accounts';
 let overviewData = null, cfgLoaded = null;
 let logPin = true, loginState = null, loginTimer = null;
 let proxyUID = '';
+let proxies = [], proxiesLoaded = false;
+let proxyEditID = '';
 let refTimer = null;
 /* 视图级筛选状态（模块级声明放在文件顶部，避免顶层 go() 早于声明执行时踩 TDZ）。 */
 let mdFilter = { q: '', realm: '', cap: '', effort: '', promo: '', sort: 'default' };
@@ -352,7 +354,7 @@ let lastPackagesAt = 0;
 let expFetching = false;                       // 到期卡片在途标记（防重复打上游）
 const EXP_FRESH_MS = 2 * 60 * 1000;            // 缓存新鲜窗口：2 分钟内复用
 
-const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志' };
+const TITLES = { accounts: '账号池', proxies: '出口代理', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志' };
 function go(v) {
   view = v;
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
@@ -360,6 +362,7 @@ function go(v) {
   $('ttl').textContent = TITLES[v];
   if (v === 'models' && !$('mdBody').children.length) loadModels();
   if (v === 'config') loadConfig();
+  if (v === 'proxies') loadProxies(true).catch(e => toast('读取代理列表失败：' + e.message, 'err'));
   if (v === 'logs') loadLogs();
   if (v === 'usage') loadUsage();
   if (v === 'packages') loadPackages();
@@ -442,7 +445,7 @@ function renderAccounts(list) {
     const usageTitle = '最近一次：' + req + ' 次 / ' + totalTok + ' / 延迟 ' + latency + ' / ' + rate;
     return '<tr class="' + cls + '" title="uid: ' + esc(s.uid) + '">' +
       '<td class="mark" aria-hidden="true"><i></i></td>' +
-      '<td class="who"><div class="nm">' + remarkName(s.uid, s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>') + (s.realm === 'global' ? ' <span class="realm-tag">国际版</span>' : '') + (s.enterprise ? ' <span class="realm-tag">企业版</span>' : '') + '</div><div class="id"' + (s.proxy ? ' title="全部上游请求固定走该代理"' : '') + '>' + esc(short) + (s.proxy ? ' · 代理 ' + esc(s.proxy) : '') + '</div></td>' +
+      '<td class="who"><div class="nm">' + remarkName(s.uid, s.nickname ? esc(s.nickname) : '<span style="color:var(--ink-3)">未命名</span>') + (s.realm === 'global' ? ' <span class="realm-tag">国际版</span>' : '') + (s.enterprise ? ' <span class="realm-tag">企业版</span>' : '') + '</div><div class="id"' + (s.proxy ? ' title="全部上游请求固定走该代理"' : '') + '>' + esc(short) + (s.proxy ? ' · 代理 ' + esc(proxyName(s.proxy_id) || s.proxy) : '') + '</div></td>' +
       '<td>' + tag + note + (limitBtn ? ' ' + limitBtn : '') + '</td>' +
       '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div></td>' +
       '<td class="num">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
@@ -485,18 +488,125 @@ function openLimits(uid) {
 function closeLimits() { $('limitsVeil').classList.remove('on'); }
 if ($('btnCloseLimits')) $('btnCloseLimits').onclick = closeLimits;
 
-// openProxy 设置账号独立出口代理：输入框不回填旧地址（后端只返回脱敏值，
-// 密码不可还原）；留空保存即清除。
-function openProxy(uid) {
+/* ── 代理库 ─────────────────────────────────────────────────────── */
+async function loadProxies(force) {
+  if (proxiesLoaded && !force) return proxies;
+  const d = await api('proxies');
+  proxies = d.proxies || [];
+  proxiesLoaded = true;
+  if (view === 'proxies') renderProxies();
+  if (overviewData) renderAccounts(overviewData.accounts || []);
+  return proxies;
+}
+function proxyOptions(selected) {
+  return '<option value="">直连（不使用代理）</option>' + proxies.map(p =>
+    '<option value="' + esc(p.id) + '"' + (p.id === selected ? ' selected' : '') + '>' +
+    esc(p.name) + ' · ' + esc(p.url) + '</option>').join('');
+}
+function proxyName(id) {
+  const p = proxies.find(x => x.id === id);
+  return p ? p.name : '';
+}
+function renderProxies() {
+  const tb = $('proxyBody');
+  if (!tb) return;
+  $('proxyNote').textContent = proxies.length ? proxies.length + ' 条可用出口' : '';
+  if (!proxies.length) {
+    tb.innerHTML = '<tr><td colspan="4"><div class="empty"><div class="big">还没有代理</div>点击「新增代理」添加代理地址；账号添加时即可选择</div></td></tr>';
+    return;
+  }
+  tb.innerHTML = proxies.map(p =>
+    '<tr>' +
+      '<td data-l="名称">' + esc(p.name) + '</td>' +
+      '<td class="clip" data-l="地址" title="' + esc(p.url) + '">' + esc(p.url) + '</td>' +
+      '<td class="num" data-l="账号数">' + (p.accounts || 0) + '</td>' +
+      '<td class="acts">' +
+        '<button class="xs ghost" data-pa="edit" data-id="' + esc(p.id) + '">编辑</button>' +
+        '<button class="xs ghost danger" data-pa="del" data-id="' + esc(p.id) + '">删除</button>' +
+      '</td></tr>').join('');
+}
+function openProxyEdit(id) {
+  proxyEditID = id || '';
+  const p = proxies.find(x => x.id === proxyEditID);
+  $('proxyEditTitle').textContent = p ? '编辑代理' : '新增代理';
+  $('proxyName').value = p ? p.name : '';
+  $('proxyUrl').value = '';
+  $('proxyUrl').placeholder = p ? '留空保持原地址（不回显密码）' : 'socks5://user:pass@127.0.0.1:1080';
+  $('proxyEditErr').hidden = true;
+  $('proxyEditVeil').classList.add('on');
+  setTimeout(() => $('proxyName').focus(), 0);
+}
+function closeProxyEdit() {
+  $('proxyEditVeil').classList.remove('on');
+  proxyEditID = '';
+}
+async function saveProxyEdit() {
+  const name = $('proxyName').value.trim();
+  const url = $('proxyUrl').value.trim();
+  if (!proxyEditID && !url) {
+    $('proxyEditErr').textContent = '请填写代理地址';
+    $('proxyEditErr').hidden = false;
+    return;
+  }
+  const btn = $('btnProxyEditSave');
+  btn.disabled = true;
+  $('proxyEditErr').hidden = true;
+  const editing = !!proxyEditID;
+  try {
+    const path = editing ? 'proxies/' + encodeURIComponent(proxyEditID) + '/update' : 'proxies';
+    await api(path, { method: 'POST', body: JSON.stringify({ name, url }) });
+    closeProxyEdit();
+    await loadProxies(true);
+    toast(editing ? '代理已更新' : '代理已添加', 'ok');
+  } catch (e) {
+    $('proxyEditErr').textContent = e.message;
+    $('proxyEditErr').hidden = false;
+  } finally { btn.disabled = false; }
+}
+async function removeProxy(id) {
+  const p = proxies.find(x => x.id === id);
+  if (!p) return;
+  if (p.accounts > 0) {
+    toast('该代理仍被 ' + p.accounts + ' 个账号使用，请先在对应账号上改为直连或其他代理', 'warn');
+    return;
+  }
+  if (!confirm('删除代理「' + p.name + '」？此操作不影响其他账号。')) return;
+  try {
+    await api('proxies/' + encodeURIComponent(id) + '/remove', { method: 'POST' });
+    await loadProxies(true);
+    toast('代理已删除', 'ok');
+  } catch (e) { toast('删除失败：' + e.message, 'err'); }
+}
+if ($('btnProxyAdd')) $('btnProxyAdd').onclick = () => openProxyEdit('');
+if ($('btnProxyEditCancel')) $('btnProxyEditCancel').onclick = closeProxyEdit;
+if ($('btnProxyEditSave')) $('btnProxyEditSave').onclick = saveProxyEdit;
+if ($('proxyBody')) $('proxyBody').addEventListener('click', ev => {
+  const b = ev.target.closest('button[data-pa]');
+  if (!b) return;
+  if (b.dataset.pa === 'edit') openProxyEdit(b.dataset.id);
+  else if (b.dataset.pa === 'del') removeProxy(b.dataset.id);
+});
+if ($('proxyName')) $('proxyName').addEventListener('keydown', ev => {
+  if (ev.key === 'Enter') { ev.preventDefault(); saveProxyEdit(); }
+  else if (ev.key === 'Escape') closeProxyEdit();
+});
+if ($('proxyUrl')) $('proxyUrl').addEventListener('keydown', ev => {
+  if (ev.key === 'Enter') { ev.preventDefault(); saveProxyEdit(); }
+  else if (ev.key === 'Escape') closeProxyEdit();
+});
+
+// openProxy 为账号选择已登记的具名代理；空 = 直连。
+async function openProxy(uid) {
   const s = ((overviewData && overviewData.accounts) || []).find(x => x.uid === uid);
   if (!s) return;
   proxyUID = uid;
   $('proxyWho').textContent = s.nickname || uid;
-  $('proxyInput').value = '';
-  $('proxyCur').textContent = s.proxy ? '当前代理：' + s.proxy : '当前直连（未设置代理）';
+  $('proxyCur').textContent = s.proxy ? '当前代理：' + (proxyName(s.proxy_id) || s.proxy) : '当前直连（未设置代理）';
   $('proxyErr').hidden = true;
+  try { await loadProxies(); }
+  catch (e) { toast('读取代理列表失败：' + e.message, 'err'); }
+  $('proxyPick').innerHTML = proxyOptions(s.proxy_id || '');
   $('proxyVeil').classList.add('on');
-  setTimeout(() => $('proxyInput').focus(), 0);
 }
 function closeProxy() {
   $('proxyVeil').classList.remove('on');
@@ -509,11 +619,13 @@ async function saveProxy() {
   btn.disabled = true;
   $('proxyErr').hidden = true;
   try {
-    const r = await api('accounts/' + encodeURIComponent(uid) + '/proxy', {
-      method: 'POST', body: JSON.stringify({ proxy: $('proxyInput').value.trim() }),
+    const proxyID = $('proxyPick').value;
+    await api('accounts/' + encodeURIComponent(uid) + '/proxy', {
+      method: 'POST', body: JSON.stringify({ proxy_id: proxyID }),
     });
     closeProxy();
-    toast(r.proxy ? '代理已保存：' + r.proxy : '已恢复直连', 'ok');
+    toast(proxyID ? '代理已保存：' + proxyName(proxyID) : '已恢复直连', 'ok');
+    await loadProxies(true);
     loadOverview(true);
   } catch (e) {
     $('proxyErr').textContent = e.message;
@@ -522,9 +634,8 @@ async function saveProxy() {
 }
 if ($('btnProxyCancel')) $('btnProxyCancel').onclick = closeProxy;
 if ($('btnProxySave')) $('btnProxySave').onclick = saveProxy;
-if ($('proxyInput')) $('proxyInput').addEventListener('keydown', ev => {
-  if (ev.key === 'Enter') { ev.preventDefault(); saveProxy(); }
-  else if (ev.key === 'Escape') closeProxy();
+if ($('proxyPick')) $('proxyPick').addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') closeProxy();
 });
 
 // renderModelLocks 模型锁池：哪些模型不能用、锁了几个号、还要锁多久。
@@ -1340,6 +1451,8 @@ $('cfgForm').onsubmit = async ev => {
 /* ── 添加账号 ─────────────────────────────────────────────────────── */
 function openAdd() {
   $('addVeil').classList.add('on');
+  loadProxies().then(() => { $('addProxyPick').innerHTML = proxyOptions(''); })
+    .catch(e => toast('读取代理列表失败：' + e.message, 'err'));
   // 重置到登录标签
   switchAddTab('login');
   $('addPick').hidden = false;
@@ -1362,7 +1475,8 @@ function startAddLogin() {
   const realm = (document.querySelector('input[name="addRealm"]:checked') || {}).value || 'cn';
   $('btnStartLogin').disabled = true;
   $('addLoad').hidden = false; $('addErr').hidden = true;
-  api('login/start', { method: 'POST', body: JSON.stringify({ realm }) }).then(r => {
+  const proxyID = $('addProxyPick').value;
+  api('login/start', { method: 'POST', body: JSON.stringify({ realm, proxy_id: proxyID }) }).then(r => {
     loginState = r.state;
     $('addUrl').textContent = r.url;
     $('addPick').hidden = true; // 选域锁定（会话已按该域发起）
@@ -1619,11 +1733,13 @@ if ($('btnCompClaimAll')) $('btnCompClaimAll').onclick = async () => {
 /* ── 轮询 ─────────────────────────────────────────────────────────── */
 function refreshVisible() {
   if (view === 'accounts') { loadOverview(true); renderCachedCompensation(); }
+  else if (view === 'proxies') loadProxies(true).catch(() => {});
   else if (view === 'logs') loadLogs();
   else if (view === 'taskscenter') reattachQueueView();
 }
 function start() {
   loadOverview(true);
+  loadProxies().catch(() => {});
   loadCompensation();                       // 补偿状态：首次进页面查一次（之后靠新鲜窗口）
   if (refTimer) clearInterval(refTimer);
   refTimer = setInterval(refreshVisible, 5000);

@@ -126,13 +126,18 @@ func (p *Pool) load() {
 	if json.Unmarshal(raw, &sf) != nil {
 		return
 	}
-	p.applyAccountsLocked(sf.Accounts)
+	p.applyProxiesLocked(sf.Proxies)
 	p.restoreSchedulingLocked(sf.Scheduling)
+	if p.applyAccountsLocked(sf.Accounts) {
+		p.saveLocked()
+	}
 }
 
 // applyAccountsLocked 用持久化账号状态覆盖/插入 byUID（placeholder 凭证，Add 时换全）。
 // 本地 load() 与 Redis 快照恢复共用；调用方必须已持有 p.mu。
-func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
+// 返回 true 表示发生了旧版 proxy URL → ProxyID 迁移，调用方应尽快回写 state。
+func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) bool {
+	migrated := false
 	now := time.Now()
 	for uid, s := range accounts {
 		// err_total 优先；旧文件的 err_count（连续错误）作一次性迁移源映射进来（二者取较大者，
@@ -141,9 +146,14 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		if int64(s.ErrCount) > errTotal {
 			errTotal = int64(s.ErrCount)
 		}
+		proxyID := s.ProxyID
+		if proxyID == "" && s.Proxy != "" {
+			proxyID = p.migrateLegacyProxyLocked(s.Proxy)
+			migrated = true
+		}
 		e := &entry{
 			a:                        &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
-			proxy:                    s.Proxy,
+			proxyID:                  proxyID,
 			credits:                  s.Credits,
 			creditsTotal:             s.CreditsTotal,
 			creditsExpiring:          s.CreditsExpiring,
@@ -222,6 +232,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		}
 		p.byUID[uid] = e
 	}
+	return migrated
 }
 
 // applySnapshotLocked 用 Redis 快照覆盖内存状态（已在择新判定后采用）。调用方必须已持有 p.mu。
@@ -235,6 +246,7 @@ func (p *Pool) adoptSnapshot(s snapshot) {
 }
 func (p *Pool) applySnapshotLocked(s snapshot) {
 	p.byUID = map[string]*entry{}
+	p.applyProxiesLocked(s.Proxies)
 	p.applyAccountsLocked(s.Accounts)
 	p.restoreSchedulingLocked(s.Scheduling)
 }
@@ -291,10 +303,14 @@ func (p *Pool) notePersistFail(err error) {
 // stateOverviewLocked 收集当前内存状态为 stateFile（供落盘 + 快照镜像复用）。调用方必须已持 p.mu。
 func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
-	sf := stateFile{Accounts: map[string]stateAccount{}, Scheduling: p.scheduling}
+	sf := stateFile{
+		Accounts:   map[string]stateAccount{},
+		Proxies:    append([]ProxyProfile(nil), p.proxies...),
+		Scheduling: p.scheduling,
+	}
 	for uid, e := range p.byUID {
 		s := stateAccount{
-			Proxy:                    e.proxy,
+			ProxyID:                  e.proxyID,
 			Credits:                  e.credits,
 			CreditsTotal:             e.creditsTotal,
 			Disabled:                 e.disabled,

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"golang.org/x/net/proxy"
 
@@ -95,6 +96,61 @@ func (c *Client) chatClientFor(a *auth.Auth) *http.Client {
 	return c.proxyClient(c.ProxyFor(a.UID), true)
 }
 
+// ProxyHTTPClient 为代理 URL 构造一次性 client（登录授权链路用）。
+// timeout 为本次流程的总超时；空 URL 返回 (nil, nil)。调用方结束会话后应
+// CloseIdleConnections，避免短生命周期 transport 的连接池滞留。
+func (c *Client) ProxyHTTPClient(raw string, timeout time.Duration) (*http.Client, error) {
+	tr, err := c.proxyTransport(raw)
+	if err != nil {
+		return nil, err
+	}
+	if tr == nil {
+		return nil, nil
+	}
+	return &http.Client{Transport: tr, Timeout: timeout}, nil
+}
+
+// proxyTransport 克隆默认 HTTP client 的 transport 并应用代理设置。
+func (c *Client) proxyTransport(raw string) (*http.Transport, error) {
+	return c.proxyTransportFrom(c.HTTP, raw)
+}
+
+// proxyTransportFrom 克隆 base 的 transport 并应用代理设置，保留 chat/普通 client
+// 各自的超时与连接池差异。空 URL 返回 (nil, nil)。
+func (c *Client) proxyTransportFrom(base *http.Client, raw string) (*http.Transport, error) {
+	normalized, err := NormalizeProxy(raw)
+	if err != nil {
+		return nil, err
+	}
+	if normalized == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(normalized)
+	if err != nil {
+		return nil, errors.New("invalid proxy url")
+	}
+	if base == nil {
+		return nil, errors.New("proxy requires an http client")
+	}
+	tr, ok := base.Transport.(*http.Transport)
+	if !ok {
+		return nil, errors.New("proxy requires *http.Transport")
+	}
+	clone := tr.Clone()
+	switch u.Scheme {
+	case "http", "https":
+		clone.Proxy = http.ProxyURL(u)
+	case "socks5", "socks5h":
+		dial, err := proxyDialer(u)
+		if err != nil {
+			return nil, err
+		}
+		clone.Proxy = nil // 显式清空，避免继承环境代理变量
+		clone.DialContext = dial
+	}
+	return clone, nil
+}
+
 // proxyClient 按代理 URL 派生独立的 *http.Transport（克隆默认 transport，
 // 保留超时/连接池加固与 HTTP/2 禁用等设置）。同一代理地址复用同一 client，
 // 否则每个请求都新建 transport 会持续泄漏连接池。
@@ -132,27 +188,11 @@ func (c *Client) proxyClient(raw string, chat bool) *http.Client {
 		return c.cacheProxyLocked(key, &http.Client{Timeout: timeout, Transport: errTransport{err: err}})
 	}
 
-	u, err := url.Parse(normalized)
+	tr, err := c.proxyTransportFrom(base, normalized)
 	if err != nil {
-		return c.cacheProxyLocked(key, &http.Client{Timeout: timeout, Transport: errTransport{err: errors.New("invalid proxy url")}})
+		return c.cacheProxyLocked(key, &http.Client{Timeout: timeout, Transport: errTransport{err: err}})
 	}
-	tr, ok := base.Transport.(*http.Transport)
-	if !ok {
-		return c.cacheProxyLocked(key, &http.Client{Timeout: timeout, Transport: errTransport{err: errors.New("proxy requires *http.Transport")}})
-	}
-	clone := tr.Clone()
-	switch u.Scheme {
-	case "http", "https":
-		clone.Proxy = http.ProxyURL(u)
-	case "socks5", "socks5h":
-		dial, err := proxyDialer(u)
-		if err != nil {
-			return c.cacheProxyLocked(key, &http.Client{Timeout: timeout, Transport: errTransport{err: err}})
-		}
-		clone.Proxy = nil // 显式清空，避免继承环境代理变量
-		clone.DialContext = dial
-	}
-	return c.cacheProxyLocked(key, &http.Client{Timeout: timeout, Transport: clone})
+	return c.cacheProxyLocked(key, &http.Client{Timeout: timeout, Transport: tr})
 }
 
 func (c *Client) cacheProxyLocked(key string, cl *http.Client) *http.Client {

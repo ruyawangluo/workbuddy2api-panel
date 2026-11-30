@@ -12,6 +12,7 @@ package panel
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -128,8 +129,10 @@ const loginTTL = 15 * time.Minute
 
 // loginSession 进行中的 OAuth 会话：创建时刻 + realm（cn/global，用于落盘与端点切换）。
 type loginSession struct {
-	created time.Time
-	realm   string // "cn" / "global"，缺省 cn
+	created  time.Time
+	realm    string // "cn" / "global"，缺省 cn
+	proxyID  string // 用户为本次登录选定的具名代理；空 = 直连
+	proxyURL string // 发起时固化，保证 auth/state → token → account 同一出口
 }
 
 // New 构建面板。
@@ -174,6 +177,10 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/proxy", p.withAuth(p.accountProxy))
+	p.mux.HandleFunc("GET /panel/api/proxies", p.withAuth(p.proxyList))
+	p.mux.HandleFunc("POST /panel/api/proxies", p.withAuth(p.proxyCreate))
+	p.mux.HandleFunc("POST /panel/api/proxies/{id}/update", p.withAuth(p.proxyUpdate))
+	p.mux.HandleFunc("POST /panel/api/proxies/{id}/remove", p.withAuth(p.proxyDelete))
 	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/tasks", p.withAuth(p.accountTasks))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/accept", p.withAuth(p.accountTaskAccept))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/accept_all", p.withAuth(p.taskAcceptAll))
@@ -691,29 +698,115 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credits": remain, "credits_total": total})
 }
 
-// accountProxy 设置/清空账号独立出口代理（空串 = 直连）。
-// 代理 URL 先经 upstream 规范化，非法输入不落盘；返回值只含脱敏后的地址。
-func (p *Panel) accountProxy(w http.ResponseWriter, r *http.Request) {
-	uid := r.PathValue("uid")
+// proxyList 返回具名代理库（地址已脱敏，含引用账号数）。
+func (p *Panel) proxyList(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"proxies": p.cfg.Pool.ProxyList()})
+}
+
+// proxyCreate 新增代理：URL 先规范化，非法或重复不落盘。
+func (p *Panel) proxyCreate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Proxy string `json:"proxy"`
+		Name string `json:"name"`
+		URL  string `json:"url"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	normalized, err := upstream.NormalizeProxy(body.Proxy)
+	normalized, err := upstream.NormalizeProxy(body.URL)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if !p.cfg.Pool.SetProxy(uid, normalized) {
-		writeErr(w, http.StatusNotFound, "account not found")
+	if normalized == "" {
+		writeErr(w, http.StatusBadRequest, "proxy url is required")
 		return
 	}
-	st, _ := p.cfg.Pool.Status(uid)
-	log.Printf("panel: proxy uid=%s configured=%v", uid, st.Proxy != "")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "proxy": st.Proxy})
+	view, err := p.cfg.Pool.AddProxy(body.Name, normalized)
+	if err != nil {
+		writeErr(w, proxyErrStatus(err), err.Error())
+		return
+	}
+	log.Printf("panel: proxy added id=%s accounts=%d", view.ID, view.Accounts)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "proxy": view})
+}
+
+// proxyUpdate 改名或改地址；url 为空表示保留原地址（面板不回显密码）。
+func (p *Panel) proxyUpdate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+		URL  string `json:"url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	raw := ""
+	if strings.TrimSpace(body.URL) != "" {
+		normalized, err := upstream.NormalizeProxy(body.URL)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		raw = normalized
+	}
+	view, err := p.cfg.Pool.UpdateProxy(r.PathValue("id"), body.Name, raw)
+	if err != nil {
+		writeErr(w, proxyErrStatus(err), err.Error())
+		return
+	}
+	log.Printf("panel: proxy updated id=%s accounts=%d", view.ID, view.Accounts)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "proxy": view})
+}
+
+// proxyDelete 删除代理；仍被账号引用时拒绝，避免账号无声回落直连。
+func (p *Panel) proxyDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	err := p.cfg.Pool.RemoveProxy(id)
+	if err != nil {
+		writeErr(w, proxyErrStatus(err), err.Error())
+		return
+	}
+	log.Printf("panel: proxy removed id=%s", id)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func proxyErrStatus(err error) int {
+	switch {
+	case errors.Is(err, pool.ErrProxyNotFound), errors.Is(err, pool.ErrAccountNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, pool.ErrProxyDuplicate), errors.Is(err, pool.ErrProxyNameExists):
+		return http.StatusConflict
+	}
+	var inUse *pool.ProxyInUseError
+	if errors.As(err, &inUse) {
+		return http.StatusConflict
+	}
+	return http.StatusBadRequest
+}
+
+// accountProxy 把账号绑定到具名代理；空 proxy_id = 恢复直连。
+func (p *Panel) accountProxy(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var body struct {
+		ProxyID string `json:"proxy_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	view, err := p.cfg.Pool.SetAccountProxy(uid, body.ProxyID)
+	if err != nil {
+		// 账号绑定场景下未知代理属于请求体引用无效，而非 URI 资源不存在。
+		if errors.Is(err, pool.ErrProxyNotFound) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeErr(w, proxyErrStatus(err), err.Error())
+		return
+	}
+	log.Printf("panel: account proxy uid=%s proxy_id=%q", uid, view.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "proxy": view})
 }
 
 // accountRemove 移除账号：先出池（立即落盘 state），再删 auth 文件。

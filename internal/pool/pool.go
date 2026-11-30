@@ -14,6 +14,7 @@ import (
 type Pool struct {
 	mu      sync.RWMutex
 	byUID   map[string]*entry
+	proxies []ProxyProfile // 具名代理库；账号 entry.proxyID 引用其 ID
 	stateFp string
 	dirty   atomic.Bool // 内存有变更待落盘
 	// store 池状态快照镜像（redisstore.Store）；nil = 无需镜像（未配置 Redis / Noop 之外也可能 nil）。
@@ -360,6 +361,24 @@ func (p *Pool) Add(a *auth.Auth) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.upsertLocked(a)
+}
+
+// AddWithProxy 插入/更新账号并在同一把锁内绑定具名代理，避免账号先以
+// 直连状态短暂可被调度。proxyID 为空表示不改变现有绑定（新账号即直连）。
+func (p *Pool) AddWithProxy(a *auth.Auth, proxyID string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	proxyID = strings.TrimSpace(proxyID)
+	if proxyID != "" && p.proxyIndexByIDLocked(proxyID) < 0 {
+		return ErrProxyNotFound
+	}
+	p.upsertLocked(a)
+	if proxyID != "" {
+		p.byUID[a.UID].proxyID = proxyID
+	}
+	p.dirty.Store(true)
+	p.saveLocked()
+	return nil
 }
 
 // SyncToDir 用最新扫描结果对齐池：新账号加入、消失的账号剔除（状态保留）。

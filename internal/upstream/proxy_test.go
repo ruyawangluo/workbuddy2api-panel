@@ -109,6 +109,37 @@ func TestProxyRoutesPerAccountAndChat(t *testing.T) {
 	}
 }
 
+func TestProxyHTTPClientUsesProxy(t *testing.T) {
+	var hits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "via-proxy")
+	}))
+	defer proxySrv.Close()
+
+	c := New()
+	cl, err := c.ProxyHTTPClient(proxySrv.URL, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://upstream.invalid/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := cl.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "via-proxy" || hits.Load() != 1 {
+		t.Fatalf("body=%q hits=%d, want via proxy", body, hits.Load())
+	}
+	if _, err := c.ProxyHTTPClient("ftp://127.0.0.1:21", time.Second); err == nil {
+		t.Fatal("invalid proxy must return an error")
+	}
+}
+
 func TestInvalidProxyNeverFallsBackToDirect(t *testing.T) {
 	var direct atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

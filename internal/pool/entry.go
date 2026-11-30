@@ -71,7 +71,9 @@ type ExpiryBucket struct {
 type Status struct {
 	UID      string `json:"uid"`
 	Nickname string `json:"nickname,omitempty"`
-	// Proxy 该账号的出口代理（已脱敏密码）；空 = 直连。
+	// ProxyID 绑定的具名代理 ID；空 = 直连。
+	ProxyID string `json:"proxy_id,omitempty"`
+	// Proxy 该账号出口代理地址（已脱敏密码）；空 = 直连。
 	Proxy        string `json:"proxy,omitempty"`
 	Credits      int64  `json:"credits"`
 	CreditsTotal int64  `json:"credits_total,omitempty"` // 积分总额度（各套餐聚合）；0 = 未知（旧 state/查询失败）
@@ -195,7 +197,7 @@ type modelCostEntry struct {
 }
 type entry struct {
 	a            *auth.Auth
-	proxy        string // 出口代理 URL（空 = 直连；含凭证，仅内存/state.json 持有，不对外）
+	proxyID      string // 绑定的具名代理 ID（空 = 直连；代理 URL 存在 Pool.proxies）
 	credits      int64
 	creditsTotal int64 // 积分总额度（UserResource 聚合；0 = 未知）
 	// creditsExpiring 配置窗口内即将过期的可用积分子集，是 credits 的一部分。
@@ -453,8 +455,9 @@ type stateAccount struct {
 	// LastCheckinDay 最近一次签到成功的本地日期（entry.lastCheckinDay 同源）。
 	// 持久化以保留「当日已签」状态：签到后重启，面板按钮不回退成「签到」。
 	LastCheckinDay string `json:"last_checkin_day,omitempty"`
-	// Proxy 账号出口代理 URL（含凭证）。与 state.json 同源持久化，
-	// 重启/Redis 快照恢复后仍固定同一出口。
+	// ProxyID 账号绑定的具名代理 ID。
+	ProxyID string `json:"proxy_id,omitempty"`
+	// Proxy 旧版账号级代理 URL（含凭证），仅读取用于迁移到 ProxyID。
 	Proxy      string     `json:"proxy,omitempty"`
 	TokenUsage TokenUsage `json:"token_usage,omitempty"`
 	// 运行态计数（soft_streak/session_dead_fails/credits_expiring）不用 omitempty：
@@ -520,6 +523,7 @@ type stateModelCost struct {
 // stateFile 持久化格式。
 type stateFile struct {
 	Accounts   map[string]stateAccount   `json:"accounts"`
+	Proxies    []ProxyProfile            `json:"proxies,omitempty"`
 	Scheduling map[string]scheduleCursor `json:"scheduling,omitempty"`
 }
 

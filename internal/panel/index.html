@@ -619,6 +619,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <li><a href="#accounts" data-view="accounts" class="on">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="5.5" r="2.6"/><path d="M2.8 13.5c.6-2.6 2.7-4 5.2-4s4.6 1.4 5.2 4"/></svg>
         账号池</a></li>
+      <li><a href="#proxies" data-view="proxies">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.6"/><path d="M2.4 8h11.2M8 2.4c1.6 1.6 2.4 3.5 2.4 5.6S9.6 12 8 13.6C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.4z"/></svg>
+        出口代理</a></li>
       <li><a href="#usage" data-view="usage">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 13.5h12"/><path d="M4.5 13.5V8.2M8 13.5V3.5M11.5 13.5v-3"/></svg>
         用量</a></li>
@@ -739,6 +742,24 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <th>锁定账号</th><th>最早解锁</th><th>全池解锁</th><th>原因</th>
           </tr></thead>
           <tbody id="mlBody"></tbody>
+        </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 出口代理 -->
+    <section class="view" id="view-proxies" hidden>
+      <div class="box">
+        <header>
+          <h3>出口代理 <span class="hint">账号池共用；账号固定走所选代理的全部上游请求</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="proxyNote"></span>
+          <button class="xs primary" id="btnProxyAdd">新增代理</button>
+        </header>
+        <div class="tbl-wrap">
+        <table class="acc">
+          <thead><tr><th>名称</th><th>地址</th><th>账号数</th><th class="c-acts"></th></tr></thead>
+          <tbody id="proxyBody"></tbody>
         </table>
         </div>
       </div>
@@ -1310,6 +1331,11 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           </div>
           <div class="hint" style="font-size:12px;margin-top:2px">国际版登录后，网关自动完成注册地区、激活与试用额度领取，全程无需手动操作。</div>
           <div class="hint" style="font-size:12px;margin-top:2px">授权链接会复用当前浏览器已登录的 WorkBuddy 账号；添加另一个账号请用无痕窗口打开链接。</div>
+          <div class="realm-row" style="margin-top:8px">
+            <span class="hint" style="font-size:12px">出口代理：</span>
+            <select id="addProxyPick"><option value="">直连（不使用代理）</option></select>
+          </div>
+          <div class="hint" style="font-size:12px;margin-top:2px">授权、签到、余额与后续全部上游请求固定走同一出口；未登记代理请先到「出口代理」页添加。</div>
         </div>
         <div id="addLoad" class="state" hidden><span class="dots">正在获取授权链接</span></div>
         <div id="addReady" hidden>
@@ -1378,10 +1404,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   <div class="dlg" style="width:560px">
     <header>
       <h3>账号代理 <span class="hint" id="proxyWho"></span></h3>
-      <div class="hint">设置后该账号的全部上游请求固定从这条代理发出。支持 http://、https://、socks5://、socks5h://；带认证写成 scheme://user:pass@host:port。留空保存 = 恢复直连。</div>
+      <div class="hint">从「出口代理」页已登记的代理中选择。选定后该账号的全部上游请求固定从这条代理发出；选「直连」即恢复本机出口。</div>
     </header>
     <div class="body">
-      <input id="proxyInput" type="text" placeholder="socks5://user:pass@127.0.0.1:1080" autocomplete="off" spellcheck="false">
+      <select id="proxyPick"><option value="">直连（不使用代理）</option></select>
       <div class="hint" id="proxyCur" style="margin-top:10px"></div>
       <div class="state err" id="proxyErr" hidden style="margin-top:10px"></div>
     </div>
@@ -1389,6 +1415,28 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <span class="grow"></span>
       <button id="btnProxyCancel">取消</button>
       <button class="primary" id="btnProxySave">保存</button>
+    </footer>
+  </div>
+</div>
+
+<!-- 代理库：新增/编辑代理 -->
+<div class="veil" id="proxyEditVeil">
+  <div class="dlg" style="width:560px">
+    <header>
+      <h3 id="proxyEditTitle">新增代理</h3>
+      <div class="hint">支持 http://、https://、socks5://、socks5h://；带认证写成 scheme://user:pass@host:port。编辑时地址留空表示保持原地址（面板不回显密码）。</div>
+    </header>
+    <div class="body">
+      <label class="hint" style="display:block;margin-bottom:4px">名称（留空自动取 host）</label>
+      <input id="proxyName" type="text" placeholder="例如 香港出口 1" autocomplete="off" maxlength="40">
+      <label class="hint" style="display:block;margin:12px 0 4px">代理地址</label>
+      <input id="proxyUrl" type="text" placeholder="socks5://user:pass@127.0.0.1:1080" autocomplete="off" spellcheck="false">
+      <div class="state err" id="proxyEditErr" hidden style="margin-top:10px"></div>
+    </div>
+    <footer>
+      <span class="grow"></span>
+      <button id="btnProxyEditCancel">取消</button>
+      <button class="primary" id="btnProxyEditSave">保存</button>
     </footer>
   </div>
 </div>
